@@ -52,9 +52,18 @@ if __name__ == '__main__':
     if not rows or len(rows) > 128:
         errors.append('Empty map or descriptor capacity exceeded')
     for name, base, size in reservations:
-        if not any(a == base and s == size and re.search(r'\bReserv\b', attrs)
-                   for _, a, s, attrs in rows):
-            errors.append(f'Missing reservation: {name}')
+        if any(a == base and s == size and re.search(r'\bReserv\b', attrs)
+               for _, a, s, attrs in rows):
+            continue
+        # The Wi-Fi-only uke UEFI intentionally reclaims mpss_region@8bc00000:
+        # MemoryMapLib splits it into a 204 MiB Conv body and a 1 MiB guard.
+        if name == 'mpss_region@8bc00000' and size == 0x0CD00000:
+            split = (('mpss_region_reclaim@8bc00000', 0x8BC00000, 0x0CC00000),
+                     ('mpss_region_guard@98800000', 0x98800000, 0x00100000))
+            if all(any(n == rn and a == ra and s == rs for n, a, s, _ in rows)
+                   for rn, ra, rs in split):
+                continue
+        errors.append(f'Missing reservation: {name}')
     for index, (name, base, size, _) in enumerate(rows):
         if base % 4096 or size % 4096 or not size:
             errors.append(f'Invalid UEFI page alignment: {name}')
