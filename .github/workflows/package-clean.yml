@@ -342,8 +342,11 @@ jobs:
 
       - name: Build UEFI firmware (official README 2.6 command)
         working-directory: UniXNU
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
+          git config --global url."https://x-access-token:${GH_TOKEN}@github.com/".insteadOf "https://github.com/"
           # The clean checkout has no proprietary Binaries/uke (extracted from the
           # tablet's stock uefi_a.img). Keep the repo's open-source UkeButtonsDxe
           # only (UKE_VENDOR_BUTTONS=0) and gate SecParti.cfg on UKE_VENDOR_HW,
