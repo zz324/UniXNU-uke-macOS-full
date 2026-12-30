@@ -25,6 +25,10 @@ on:
         description: "GitHub-hosted macOS runner label (arm64 default macos-26; Intel fallback macos-26-intel)"
         required: false
         default: "macos-26"
+      entry_probe_reset_delay:
+        description: "Optional post-MMU entry-probe reset delay in seconds (diagnostic; empty or 0 keeps normal build)"
+        required: false
+        default: "0"
 
 permissions:
   contents: read
@@ -257,6 +261,28 @@ jobs:
           target = "DEBUG"
           EOF
           sed -E 's/(trust_cache|data_ramdisk) = ".*"$/\1 = "<private path>"/' UniXNU/unixnu.local.toml
+
+      - name: Configure optional post-MMU entry probe reset checkpoint
+        if: inputs.entry_probe_reset_delay != '' && inputs.entry_probe_reset_delay != '0'
+        env:
+          ENTRY_PROBE_RESET_DELAY: ${{ inputs.entry_probe_reset_delay }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, pathlib, re
+          delay = int(os.environ['ENTRY_PROBE_RESET_DELAY'])
+          assert 1 <= delay <= 60, delay
+          p = pathlib.Path('UniXNU-uke/board.toml')
+          s = p.read_text()
+          s, n = re.subn(r'(?m)^panic_screen = true(?:\s+#.*)?\s*$', 'panic_screen = false', s)
+          assert n == 1, f'panic_screen assignment count {n}'
+          m = re.search(r'(?m)^\[payload\]\s*$', s)
+          assert m, '[payload] section missing'
+          assert 'entry_probe_reset_delay' not in s, 'entry_probe_reset_delay already present'
+          s = s[:m.end()] + f'\nentry_probe_reset_delay = {delay}' + s[m.end():]
+          p.write_text(s)
+          print(f'diagnostic post-MMU entry probe reset enabled: delay={delay}s panic_screen=false')
+          PY
 
       - name: Build payload (hardware-verified bring-up boot args)
         working-directory: UniXNU
