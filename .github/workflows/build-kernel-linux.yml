@@ -483,6 +483,12 @@ jobs:
             cp "$OUT/kernel/kernel.json" artifacts/ 2>/dev/null || true
             cp "$OUT/kernel/kernel.map.json" artifacts/ 2>/dev/null || true
             sha256sum "$OUT/kernel/kernel.macho" | tee artifacts/kernel.macho.sha256
+            policy_bundle="$OUT/tree/build/sheng-source-storage/root-policies.bin"
+            if [ -f "$policy_bundle" ]; then
+              cp "$policy_bundle" artifacts/
+            else
+              echo "root-policies.bin not collected (missing $policy_bundle)" >> artifacts/MISSING.txt
+            fi
           fi
           NATIVE="$OUT/tree/build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/mach.development.bcm2837.unstripped.noctf"
           if [ -n "$OUT" ] && [ -f "$NATIVE" ]; then
