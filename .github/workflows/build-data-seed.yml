@@ -65,6 +65,8 @@ jobs:
         working-directory: UniXNU
         run: |
           set -euo pipefail
+          # Latest core stores git feed checkouts under out/feeds; populate the pinned sm7675 SoC source first.
+          ./unixnu fetch sm7675 -D ../UniXNU-uke
           ./unixnu ipsw fetch OS -D ../UniXNU-uke | tee /tmp/os-member.txt
 
       - name: Build the ${{ inputs.data_gib || '192' }} GiB macOS Data seed
