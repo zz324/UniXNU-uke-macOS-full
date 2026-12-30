@@ -1,0 +1,451 @@
+name: package-clean-16k
+
+# Clean-baseline packaging for Xiaomi Pad 7 (uke, 8+128GB), built only from the
+# official TongHuaQWQ/UniXNU-uke-macOS 16K macOS 27.3 (26C5035r) tree:
+#   - kernel artifact comes from build-kernel-min.yml (uke-macos_defconfig)
+#   - Data seed comes from build-data-seed.yml (80 GiB, default UUID)
+#   - payload / vendor_boot / UEFI boot.img follow README.zh-CN.md 2.5-2.6
+# Only private inputs kept out of git: generated 80 GiB Data seed, extracted
+# StaticTrustCache, stock vendor_boot_a.img and this device's unique-chip-id.
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_run_id:
+        description: "Run ID of the successful build-kernel-linux.yml run (artifact uke-kernel-min-linux)"
+        required: true
+      seed_run_id:
+        description: "Run ID of the successful build-data-seed.yml run (artifact uke-macos-data-seed-80g)"
+        required: true
+      seed_gib:
+        description: "Data seed GiB used by the seed run"
+        required: false
+        default: "80"
+      runner:
+        description: "GitHub-hosted macOS runner label (arm64 default macos-26; Intel fallback macos-26-intel)"
+        required: false
+        default: "macos-26"
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: package-clean-16k-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  prepare-firmware:
+    uses: ./.github/workflows/fetch-xiaomi-firmware.yml
+    with:
+      checkout_path: UniXNU-uke
+      cache_key: v3-cn
+
+  package:
+    needs: prepare-firmware
+    runs-on: ${{ inputs.runner || 'macos-26' }}
+    timeout-minutes: 180
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: 1
+      HOMEBREW_NO_INSTALL_CLEANUP: 1
+
+    steps:
+      - name: Check out the clean device repository
+        uses: actions/checkout@v4
+        with:
+          path: UniXNU-uke
+
+      - name: Check out the UniXNU core (macos)
+        uses: actions/checkout@v4
+        with:
+          repository: TongHuaQWQ/UniXNU
+          ref: macos
+          path: UniXNU
+
+      - name: Check out the UEFI firmware repository (uke)
+        uses: actions/checkout@v4
+        with:
+          repository: TongHuaQWQ/uefi-uke
+          ref: uke
+          path: uefi-uke
+
+      - name: Check out the SM7675 SoC layer (feeds.toml pin)
+        run: |
+          set -euo pipefail
+          python3 - <<'PY' > /tmp/sm7675.txt
+          import tomllib
+          d = tomllib.load(open('UniXNU-uke/feeds.toml', 'rb'))
+          s = next(x for x in d['source'] if x['name'] == 'sm7675')
+          print(s['git'])
+          print(s['commit'])
+          PY
+          url=$(sed -n 1p /tmp/sm7675.txt)
+          sha=$(sed -n 2p /tmp/sm7675.txt)
+          git init -q UniXNU-sm7675-common
+          git -C UniXNU-sm7675-common remote add origin "$url"
+          git -C UniXNU-sm7675-common fetch -q --depth 1 origin "$sha" || git -C UniXNU-sm7675-common fetch -q origin
+          git -C UniXNU-sm7675-common checkout -q "$sha"
+          git -C UniXNU-sm7675-common log -1 --format='%h %s'
+
+      - name: Restore Xiaomi firmware cache
+        uses: actions/cache/restore@v4
+        continue-on-error: true
+        with:
+          path: UniXNU-uke/.cache/firmware
+          key: uke-xiaomi-firmware-UniXNU-uke-v1
+          restore-keys: uke-xiaomi-firmware-UniXNU-uke-
+
+      - name: Expose A732 GPU firmware to core cache path
+        run: |
+          if [ -d UniXNU-uke/.cache/firmware/uke-gpu ]; then
+            mkdir -p UniXNU/.cache/firmware
+            rm -rf UniXNU/.cache/firmware/uke-gpu
+            cp -R UniXNU-uke/.cache/firmware/uke-gpu UniXNU/.cache/firmware/uke-gpu
+          fi
+
+      - name: Install host tools
+        run: |
+          set -euo pipefail
+          brew install cmake ninja unifdef llvm mtools dtc lld bison pkgconf nasm openssl@3 blacktop/tap/ipsw
+          for prefix in llvm lld unifdef bison; do
+            p="$(brew --prefix "$prefix")/bin"
+            if [ -d "$p" ]; then echo "$p" >> "$GITHUB_PATH"; fi
+          done
+          echo "$(brew --prefix openssl@3)/bin" >> "$GITHUB_PATH"
+          export PATH="$(brew --prefix llvm)/bin:$(brew --prefix lld)/bin:$(brew --prefix unifdef)/bin:$(brew --prefix bison)/bin:$PATH"
+          ok=1
+          for t in clang xcodebuild make git python3 ninja cmake dtc fdtget fdtput mformat mcopy unifdef ipsw aea; do
+            command -v "$t" >/dev/null || { echo "missing tool: $t"; ok=0; }
+          done
+          for t in llvm-nm llvm-objcopy llvm-lib lld-link; do
+            command -v "$t" >/dev/null || { echo "missing tool: $t"; ok=0; }
+          done
+          command -v nasm >/dev/null || { echo "missing tool: nasm"; ok=0; }
+          [ "$ok" = 1 ]
+
+      - name: Download kernel and Data-seed artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p kernel_art seed_art
+          gh run download "${{ inputs.kernel_run_id }}" -R "${{ github.repository }}" -n uke-kernel-min-linux -D kernel_art
+          gh run download "${{ inputs.seed_run_id }}" -R "${{ github.repository }}" -n "uke-macos-data-seed-${{ inputs.seed_gib || '80' }}g" -D seed_art
+          echo "--- kernel_art"
+          find kernel_art -maxdepth 3 -type f -print
+          echo "--- seed_art"
+          find seed_art -maxdepth 3 -type f -print
+          KERNEL_MACHO=$(find kernel_art -type f -name kernel.macho | head -1)
+          ROOT_POLICIES=$(find kernel_art -type f -name root-policies.bin | head -1)
+          SEED_DBR=$(find seed_art -type f -name data.dbr | head -1)
+          test -n "$KERNEL_MACHO" && test -f "$KERNEL_MACHO"
+          test -n "$ROOT_POLICIES" && test -f "$ROOT_POLICIES"
+          test -n "$SEED_DBR" && test -f "$SEED_DBR"
+          echo "KERNEL_MACHO=$(realpath "$KERNEL_MACHO")" >> "$GITHUB_ENV"
+          echo "ROOT_POLICIES=$(realpath "$ROOT_POLICIES")" >> "$GITHUB_ENV"
+          echo "SEED_DBR=$(realpath "$SEED_DBR")" >> "$GITHUB_ENV"
+
+      - name: Tolerate newer clang warning names in archive recipes
+        run: |
+          python3 - <<'PY'
+          import pathlib
+          targets = ['UniXNU/scripts/build-arm-driver.py',
+                     'UniXNU-uke/scripts/build-native-legacy-display.py',
+                     'UniXNU-uke/scripts/build-macos27-legacy-display.py',
+                     'UniXNU-uke/scripts/build-native-adreno-kits.py',
+                     'UniXNU-uke/scripts/build-adreno740-accelerator.py']
+          for name in targets:
+              p = pathlib.Path(name)
+              if not p.is_file():
+                  print('skipped (absent):', name)
+                  continue
+              s = p.read_text()
+              changed = False
+              if name == 'UniXNU/scripts/build-arm-driver.py' and "kits/uke" not in s:
+                  kit_anchor = "'-I', str(ROOT / 'kits/sheng')"
+                  if kit_anchor in s:
+                      s = s.replace(kit_anchor, "'-I', str(ROOT / 'kits/uke'), '-I', str(ROOT / 'kits/sheng')", 1)
+                      changed = True
+              if '-Wno-unknown-warning-option' not in s:
+                  anchor = "'-Wno-unused-parameter'"
+                  if anchor in s:
+                      s = s.replace(anchor, anchor + ", '-Wno-unknown-warning-option'", 1)
+                      changed = True
+              if changed:
+                  p.write_text(s)
+                  print('patched:', name)
+              else:
+                  print('already patched / anchor absent:', name)
+          PY
+
+      - name: Allow M cluster type in clean core ADT generator
+        run: |
+          python3 - <<'PY'
+          import pathlib
+          p = pathlib.Path('UniXNU/scripts/unixnu/devicetree.py')
+          s = p.read_text()
+          old = ("            # XNU reads the cluster type as an integer character: 'E' or 'P'.\n"
+                 "            kind = entry.strings('unixnu,cluster-type')\n"
+                 "            if kind not in (['E'], ['P']):\n"
+                 "                raise Error(f'{entry.name}: unixnu,cluster-type must be \"E\" or \"P\"')\n")
+          new = ("            # XNU reads the cluster type as an integer character: 'E', 'M' or 'P'.\n"
+                 "            kind = entry.strings('unixnu,cluster-type')\n"
+                 "            if kind not in (['E'], ['M'], ['P']):\n"
+                 "                raise Error(f'{entry.name}: unixnu,cluster-type must be \"E\", \"M\" or \"P\"')\n")
+          if old in s:
+              p.write_text(s.replace(old, new, 1))
+              print('patched:', p)
+          elif new in s:
+              print('already patched:', p)
+          else:
+              raise SystemExit('cluster-type validation block not found')
+          PY
+
+      - name: Fetch Apple references
+        working-directory: UniXNU
+        run: |
+          set -euo pipefail
+          ./unixnu fetch xnu libplatform libdispatch AvailabilityVersions libpthread corecrypto-2023 IOStorageFamily -D ../UniXNU-uke
+
+      - name: Fetch and bundle trust caches from the target IPSW
+        working-directory: UniXNU
+        run: |
+          set -euo pipefail
+          # DarwinBoot ValidTrustCaches requires the bundle layout from
+          # scripts/bundle-ipsw-trust.py (module count/offsets header + raw
+          # version-2 modules). Passing the IM4P StaticTrustCache directly made
+          # DarwinBoot refuse the kernel with EFI_COMPROMISED_DATA.
+          # Collect the three printed member paths, one per component.
+          ./unixnu ipsw fetch -D ../UniXNU-uke StaticTrustCache > /tmp/tc_static.txt
+          ./unixnu ipsw fetch -D ../UniXNU-uke Cryptex1,SystemTrustCache > /tmp/tc_system.txt
+          ./unixnu ipsw fetch -D ../UniXNU-uke Cryptex1,AppTrustCache > /tmp/tc_app.txt
+          STATIC=$(tail -1 /tmp/tc_static.txt)
+          SYSTEM=$(tail -1 /tmp/tc_system.txt)
+          APP=$(tail -1 /tmp/tc_app.txt)
+          test -f "$STATIC" && test -f "$SYSTEM" && test -f "$APP"
+          python3 scripts/bundle-ipsw-trust.py "$PWD/../trust.bundle" "$STATIC" "$SYSTEM" "$APP"
+          BUNDLE="$PWD/../trust.bundle"
+          test -f "$BUNDLE"
+          shasum -a 256 "$BUNDLE" | tee /tmp/trustcache.sha256
+          echo "TRUST_CACHE=$BUNDLE" >> "$GITHUB_ENV"
+
+      - name: Configure uke-macos_defconfig and stage kernel + root policies
+        working-directory: UniXNU
+        run: |
+          set -euo pipefail
+          ./unixnu defconfig uke-macos_defconfig -D ../UniXNU-uke
+          ./unixnu tree -D ../UniXNU-uke
+          OUT=$(./unixnu status --json -D ../UniXNU-uke | python3 -c 'import json,sys; print(json.load(sys.stdin)["output"])')
+          OUT=$(cd "$OUT" && pwd)
+          echo "UKE_OUT_DIR=$OUT" >> "$GITHUB_ENV"
+          mkdir -p "$OUT/kernel" "$OUT/tree/build/sheng-source-storage"
+          cp "$KERNEL_MACHO" "$OUT/kernel/kernel.macho"
+          cp "$ROOT_POLICIES" "$OUT/tree/build/sheng-source-storage/root-policies.bin"
+          test -f "$OUT/tree/build/sheng-source-storage/root-policies.bin"
+          ls -lh "$OUT/kernel/kernel.macho" "$OUT/tree/build/sheng-source-storage/root-policies.bin"
+
+      - name: Write local input map (unixnu.local.toml)
+        run: |
+          set -euo pipefail
+          cat > UniXNU/unixnu.local.toml <<EOF
+          [build]
+          device = "$GITHUB_WORKSPACE/UniXNU-uke"
+          uefi = "$GITHUB_WORKSPACE/uefi-uke"
+          trust_cache = "$TRUST_CACHE"
+          data_ramdisk = "$SEED_DBR"
+          unique_chip_id = "f1a11b72"
+          target = "DEBUG"
+          EOF
+          sed -E 's/(trust_cache|data_ramdisk) = ".*"$/\1 = "<private path>"/' UniXNU/unixnu.local.toml
+
+      - name: Build payload (hardware-verified bring-up boot args)
+        working-directory: UniXNU
+        run: |
+          set -euo pipefail
+          # Match docs/BRINGUP-MACOS27-UKE-20261219.md stable boot args:
+          # -v and -uketextconsole are mandatory (without them XNU resets before console),
+          # native-ufs-mcq=0 avoids the UFS 4.0 MCQ incompatibility, bluetooth=0 overrides
+          # board.toml's bluetooth=1 (known 5/5 hard hang); do not pass sep=3 / acm=3 here.
+          ./unixnu build payload -D ../UniXNU-uke \
+            --kernel-arg gpu-metal=2 \
+            --kernel-arg native-ufs-mcq=0 \
+            --kernel-arg=-v \
+            --kernel-arg=-uketextconsole \
+            --kernel-arg bluetooth=0
+          test -f "$UKE_OUT_DIR/payload/payload.img"
+          ls -lh "$UKE_OUT_DIR/payload/payload.img"
+          rm -f /tmp/unixnu.toml
+          mcopy -i "$UKE_OUT_DIR/payload/payload.img" ::/EFI/UniXNU/unixnu.toml /tmp/unixnu.toml
+          cat /tmp/unixnu.toml
+
+      - name: Disable UniXNU auto-boot countdown (manual selection only)
+        working-directory: UniXNU
+        run: |
+          set -euo pipefail
+          PAYLOAD="$UKE_OUT_DIR/payload/payload.img"
+          mcopy -i "$PAYLOAD" ::/EFI/UniXNU/unixnu.toml /tmp/unixnu.toml
+          python3 - <<'PY'
+          import pathlib
+          p = pathlib.Path('/tmp/unixnu.toml')
+          s = p.read_text()
+          if 'timeout = 3\n' in s:
+              s = s.replace('timeout = 3\n', 'timeout = -1\nfallback_timeout = 86400\n', 1)
+          p.write_text(s)
+          PY
+          mcopy -o -i "$PAYLOAD" /tmp/unixnu.toml ::/EFI/UniXNU/unixnu.toml
+          mcopy -i "$PAYLOAD" ::/EFI/UniXNU/unixnu.toml /tmp/unixnu.toml.verify
+          grep -q '^timeout = -1$' /tmp/unixnu.toml.verify
+          grep -q '^fallback_timeout = 86400$' /tmp/unixnu.toml.verify
+          echo "UniXNU auto-boot disabled; menu waits for manual selection:"
+          head -n 8 /tmp/unixnu.toml.verify
+
+      - name: Download original stock vendor_boot_a.img
+        run: |
+          set -euo pipefail
+          mkdir -p stock
+          curl -fL --retry 3 --max-time 300 -o stock/vendor_boot_a.img \
+            https://github.com/zz324/macOS-ForUke/releases/download/uke128-inputs/vendor_boot_a.img
+          size=$(stat -f%z stock/vendor_boot_a.img)
+          echo "stock vendor_boot_a.img size=$size"
+          test "$size" = "100663296"
+          shasum -a 256 stock/vendor_boot_a.img | tee /tmp/stock-vendor_boot.sha256
+          python3 - <<'PY'
+          import os, pathlib, struct
+          data = pathlib.Path('stock/vendor_boot_a.img').read_bytes()
+          assert data[:8] == b'VNDRBOOT', 'vendor_boot magic missing'
+          version, page = struct.unpack_from('<2I', data, 8)
+          assert version == 4 and page == 4096, (version, page)
+          ramdisk_size = struct.unpack_from('<I', data, 24)[0]
+          dtb_size = struct.unpack_from('<I', data, 2100)[0]
+          dtb_start = (page + ramdisk_size + page - 1) // page * page
+          dtb = data[dtb_start:dtb_start + dtb_size]
+          assert len(dtb) == dtb_size and dtb[:4] == b'\xd0\x0d\xfe\xed', 'invalid stock DTB'
+          out = pathlib.Path(os.environ['UKE_OUT_DIR']) / 'tree/build/uke/uke.dtb'
+          out.parent.mkdir(parents=True, exist_ok=True)
+          out.write_bytes(dtb)
+          print(f'extracted stock vendor_boot DTB {dtb_size} bytes -> {out}')
+          PY
+          test -f "$UKE_OUT_DIR/tree/build/uke/uke.dtb"
+          fdtget -l "$UKE_OUT_DIR/tree/build/uke/uke.dtb" /reserved-memory >/dev/null
+
+      - name: Build vendor_boot.img (official README 2.5 command)
+        working-directory: UniXNU
+        run: |
+          set -euo pipefail
+          ./unixnu vendor_boot -D ../UniXNU-uke \
+            --stock ../stock/vendor_boot_a.img \
+            --ramdisk "$UKE_OUT_DIR/payload/payload.img" \
+            -o "$UKE_OUT_DIR/vendor_boot.img"
+          size=$(stat -f%z "$UKE_OUT_DIR/vendor_boot.img")
+          echo "vendor_boot.img size=$size (limit 100663296)"
+          test "$size" -le "100663296"
+
+      - name: Build UEFI firmware (official README 2.6 command)
+        working-directory: UniXNU
+        run: |
+          set -euo pipefail
+          # The clean checkout has no proprietary Binaries/uke (extracted from the
+          # tablet's stock uefi_a.img). Keep the repo's open-source UkeButtonsDxe
+          # only (UKE_VENDOR_BUTTONS=0) and gate SecParti.cfg on UKE_VENDOR_HW,
+          # matching the two clean-build changes in upstream PR TongHuaQWQ/uefi-uke#7.
+          python3 - <<'PY'
+          from pathlib import Path
+          dsc = Path('../uefi-uke/Platforms/Xiaomi/ukePkg/uke.dsc')
+          s = dsc.read_text()
+          old = '  UKE_VENDOR_BUTTONS             = 1\n'
+          assert old in s, 'UKE_VENDOR_BUTTONS default not found in uke.dsc'
+          dsc.write_text(s.replace(old, '  UKE_VENDOR_BUTTONS             = 0\n', 1))
+          raw = Path('../uefi-uke/Platforms/Xiaomi/ukePkg/Include/RAW.inc')
+          r = raw.read_text()
+          old_raw = '''// Board raw files must come from uke firmware, not QRD8550.
+            FILE FREEFORM = A1E235DE-E825-4591-9623-C43175811826 {
+              SECTION UI = "SecParti.cfg"
+              SECTION RAW = Binaries/uke/RawFiles/SecParti.cfg
+            }
+          '''
+          new_raw = '''// Board raw files must come from uke firmware, not QRD8550.
+          !if $(UKE_VENDOR_HW) == 1
+            FILE FREEFORM = A1E235DE-E825-4591-9623-C43175811826 {
+              SECTION UI = "SecParti.cfg"
+              SECTION RAW = Binaries/uke/RawFiles/SecParti.cfg
+            }
+          !endif
+          '''
+          assert old_raw in r, 'RAW.inc SecParti.cfg block not found'
+          raw.write_text(r.replace(old_raw, new_raw, 1))
+          print('UEFI: UKE_VENDOR_BUTTONS=0, SecParti.cfg gated by UKE_VENDOR_HW')
+          PY
+          ./unixnu build firmware -D ../UniXNU-uke --uefi ../uefi-uke --target DEBUG
+
+      - name: Build boot.img (official README 2.6 command)
+        working-directory: UniXNU
+        run: |
+          set -euo pipefail
+          ./unixnu bootimg -D ../UniXNU-uke \
+            --uefi ../uefi-uke \
+            --dtb "$UKE_OUT_DIR/tree/build/uke/uke.dtb" \
+            --ramdisk none \
+            -o "$UKE_OUT_DIR/boot.img"
+          test -f "$UKE_OUT_DIR/boot.img"
+          ls -lh "$UKE_OUT_DIR/boot.img"
+
+      - name: Stage images and write package manifest
+        working-directory: UniXNU
+        env:
+          KERNEL_RUN_ID: ${{ inputs.kernel_run_id }}
+          SEED_RUN_ID: ${{ inputs.seed_run_id }}
+        run: |
+          set -euo pipefail
+          mkdir -p ../dist
+          cp "$UKE_OUT_DIR/boot.img" ../dist/boot.img
+          cp "$UKE_OUT_DIR/vendor_boot.img" ../dist/vendor_boot.img
+          cp "$UKE_OUT_DIR/payload/payload.img" ../dist/payload.img
+          cp "$UKE_OUT_DIR/kernel/kernel.macho" ../dist/kernel.macho
+          cp /tmp/unixnu.toml ../dist/unixnu.toml
+          python3 - <<'PY'
+          import hashlib, json, os, pathlib, subprocess, tomllib
+          dist = pathlib.Path('../dist')
+          def sha(p):
+              h=hashlib.sha256()
+              with open(p,'rb') as f:
+                  for b in iter(lambda:f.read(1<<20), b''):
+                      h.update(b)
+              return h.hexdigest()
+          device_commit = os.environ.get('GITHUB_SHA','')
+          core_commit = subprocess.check_output(['git','-C','.','rev-parse','HEAD'], text=True).strip()
+          uefi_commit = subprocess.check_output(['git','-C','../uefi-uke','rev-parse','HEAD'], text=True).strip()
+          sm_commit = subprocess.check_output(['git','-C','../UniXNU-sm7675-common','rev-parse','HEAD'], text=True).strip()
+          files = {}
+          for name in ['boot.img','vendor_boot.img','payload.img','kernel.macho','unixnu.toml']:
+              p = dist/name
+              files[name] = {'bytes': p.stat().st_size, 'sha256': sha(p)}
+          trust = os.environ.get('TRUST_CACHE')
+          seed = os.environ.get('SEED_DBR')
+          manifest = {
+              'board': 'uke', 'model': 'Xiaomi Pad 7 / POCO Pad X1', 'ram_gib': 8, 'storage_gb': 128,
+              'os': 'macOS 27.3 (26C5035r), iPhoneOS 27 SDK kernel build',
+              'pagesize': '16 KiB', 'defconfig': 'uke-macos_defconfig',
+              'baseline': 'clean TongHuaQWQ/UniXNU-uke-macOS main (f1c1674e14) full rebuild',
+              'commits': {'device': device_commit, 'core': core_commit, 'uefi': uefi_commit, 'sm7675': sm_commit},
+              'inputs': {
+                  'kernel_run_id': os.environ.get('KERNEL_RUN_ID'),
+                  'seed_run_id': os.environ.get('SEED_RUN_ID'),
+                  'data_seed_sha256': sha(seed),
+                  'trust_cache_sha256': sha(trust),
+                  'unique_chip_id_baked': True,
+                  'stock_vendor_boot_sha256': open('/tmp/stock-vendor_boot.sha256').read().split()[0],
+              },
+              'files': files,
+          }
+          (dist/'package.manifest.json').write_text(json.dumps(manifest, indent=2, ensure_ascii=False)+'\n')
+          print((dist/'package.manifest.json').read_text())
+          PY
+          ls -lh ../dist
+
+      - name: Upload clean images artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: images-uke128-clean
+          path: dist/
+          if-no-files-found: error
+          retention-days: 14
